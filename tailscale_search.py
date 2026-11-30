@@ -688,7 +688,10 @@ def _keep_relevant(
     a name should not surface a movie that shares one word with it). If the
     filter would empty the list, the original list is kept — never worse.
     """
-    stop = {"the", "and", "for", "with", "from", "that", "this"}
+    stop = {
+        "the", "and", "for", "with", "from", "that", "this",
+        "com", "net", "org", "www", "http", "https", "html",
+    }
     toks = {
         t.lower()
         for t in re.findall(r"[A-Za-z0-9']+", query)
@@ -717,8 +720,38 @@ def web_search(
     behind it, de-duplicated by URL.
     """
     q = query.strip()
+    if re.fullmatch(r"[\w-]+(\.[\w-]+)+", q):
+        # A bare domain ("bigdadthechairman.com") is an address, not a
+        # question — engines that treat it as words return junk. Answer with
+        # the site itself first (fetched live), then exact-phrase matches.
+        domain = q.lower()
+        results: List[Dict[str, object]] = []
+        info = fetch_and_parse_url("https://" + domain)
+        if info and info.get("title"):
+            results.append(
+                _web_result(
+                    {
+                        "url": "https://" + domain,
+                        "title": str(info["title"]),
+                        "summary": str(info.get("summary", ""))[:300],
+                    },
+                    "Direct",
+                )
+            )
+        quoted, quoted_source, _ = _web_search_once(f'"{domain}"', limit)
+        sld = domain.split(".")[0]
+        for r in quoted:
+            hay = (
+                str(r["url"]) + " " + str(r["title"]) + " " + str(r.get("summary", ""))
+            ).lower()
+            if str(r["url"]).rstrip("/") != "https://" + domain and sld in hay:
+                results.append(r)
+        if results:
+            return results[:limit], quoted_source or "Direct", None
+        return _web_search_once(q, limit)
     if len(q.split()) >= 3 and '"' not in q:
         phrase_results, phrase_source, _ = _web_search_once(f'"{q}"', limit)
+        phrase_results = _keep_relevant(phrase_results, q)
         if len(phrase_results) >= 3:
             return phrase_results, phrase_source, None
         plain_results, plain_source, plain_error = _web_search_once(q, limit)
