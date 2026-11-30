@@ -24,6 +24,8 @@ import json
 import operator
 import os
 import re
+import ipaddress
+import secrets
 import socket
 import socketserver
 import sqlite3
@@ -44,6 +46,24 @@ from typing import Dict, List, Optional, Tuple
 # ==============================================================================
 
 DB_PATH = os.environ.get("SEARCH_DB_PATH", "tailscale_search.db")
+
+
+def _load_access_token() -> str:
+    """Optional access token: SEARCH_TOKEN env var, or a token.txt file
+    sitting next to this script (one line, a word you invent). When set,
+    every API call must present it. Never commit token.txt anywhere."""
+    env = os.environ.get("SEARCH_TOKEN", "").strip()
+    if env:
+        return env
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "token.txt")
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except Exception:
+        return ""
+
+
+ACCESS_TOKEN = _load_access_token()
 DEFAULT_PORT = int(os.environ.get("SEARCH_PORT", "8088"))
 USER_AGENT = "SonicTailSearchBot/1.0 (+internal-mesh)"
 
@@ -164,8 +184,47 @@ class CleanHTMLParser(HTMLParser):
         }
 
 
+_BLOCKED_NETS = [
+    ipaddress.ip_network(n)
+    for n in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "0.0.0.0/8",
+        "::1/128",
+        "fe80::/10",
+        "fc00::/7",
+    )
+]
+
+
+def _fetch_blocked(url: str) -> bool:
+    """SSRF guard: refuse fetches to LAN/private addresses, so crawl and
+    save can't be aimed at the home network (router admin pages, other
+    devices). Public sites and the Tailscale range stay allowed."""
+    try:
+        host = urllib.parse.urlparse(url).hostname or ""
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return True
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except Exception:
+            continue
+        if ip in ipaddress.ip_network("100.64.0.0/10"):
+            continue
+        if any(ip in net for net in _BLOCKED_NETS):
+            return True
+    return False
+
+
 def fetch_and_parse_url(url: str, timeout: float = 8.0) -> Optional[Dict[str, object]]:
     """Fetches an HTTP/HTTPS page and extracts title, summary, text, and links."""
+    if _fetch_blocked(url):
+        return None
     try:
         req = urllib.request.Request(
             url,
@@ -950,6 +1009,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SonicTailSearch • Private Tailnet Search</title>
   <link rel="search" type="application/opensearchdescription+xml" title="SonicTailSearch" href="/opensearch.xml" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icon-512.png" />
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="theme-color" content="#1d0b38" />
   <style>
     :root {
       --bg: #0b0f17;
@@ -1305,7 +1368,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div class="grid-form" style="margin-top: 0.75rem; grid-template-columns: auto auto 1fr;">
-        <a href="/api/export"><button class="secondary" type="button">Export index (JSON)</button></a>
+        <button class="secondary" type="button" onclick="downloadExport()">Export index (JSON)</button>
         <button class="secondary" onclick="document.getElementById('importFile').click()">Import index (JSON)</button>
         <input type="file" id="importFile" accept=".json,application/json" style="display: none;" onchange="importIndex(this)" />
         <span>Back up your whole index, or move it to another machine.</span>
@@ -1322,6 +1385,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const searchInput = document.getElementById("searchInput");
     const resultsList = document.getElementById("resultsList");
     const metaBar = document.getElementById("metaBar");
+
+    async function apiFetch(url, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {}, {
+        "X-Access-Token": sessionStorage.getItem("stsToken") || ""
+      });
+      let res = await fetch(url, Object.assign({}, opts, { headers }));
+      if (res.status === 401) {
+        const t = prompt("This SonicTailSearch asks for its access token:");
+        if (t) {
+          sessionStorage.setItem("stsToken", t);
+          headers["X-Access-Token"] = t;
+          res = await fetch(url, Object.assign({}, opts, { headers }));
+        }
+      }
+      return res;
+    }
 
     searchInput.addEventListener("input", () => {
       clearTimeout(debounceTimer);
@@ -1379,7 +1458,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       const webOn = category === "web" || document.getElementById("webToggle").checked;
       const url = `/api/search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}&web=${webOn ? "1" : "0"}`;
-      const res = await fetch(url);
+      const res = await apiFetch(url);
       const data = await res.json();
       const webResults = data.web_results || [];
 
@@ -1451,7 +1530,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const maxPages = parseInt(document.getElementById("crawlPages").value || "10", 10);
       if (!url) return;
 
-      const res = await fetch("/api/crawl", {
+      const res = await apiFetch("/api/crawl", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url, category, max_pages: maxPages })
@@ -1466,7 +1545,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const category = document.getElementById("localCategory").value;
       if (!folder) return;
 
-      const res = await fetch("/api/index-folder", {
+      const res = await apiFetch("/api/index-folder", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ folder, category })
@@ -1482,7 +1561,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       btn.disabled = true;
       btn.textContent = "Saving...";
       try {
-        const res = await fetch("/api/save", {
+        const res = await apiFetch("/api/save", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ url: item.url })
@@ -1495,12 +1574,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    async function downloadExport() {
+      const res = await apiFetch("/api/export");
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "sonictailsearch-index.json";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
     async function importIndex(input) {
       const file = input.files[0];
       if (!file) return;
       try {
         const text = await file.text();
-        const res = await fetch("/api/import", {
+        const res = await apiFetch("/api/import", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: text
@@ -1515,7 +1605,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     async function refreshStats() {
-      const res = await fetch("/api/stats");
+      const res = await apiFetch("/api/stats");
       const data = await res.json();
       document.getElementById("docCount").textContent = `${data.stats.total_documents} docs`;
       const st = data.crawler;
@@ -1588,10 +1678,23 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def _authorized(self) -> bool:
+        """When an access token is configured, API calls must present it."""
+        if not ACCESS_TOKEN:
+            return True
+        given = self.headers.get("X-Access-Token", "")
+        return secrets.compare_digest(given, ACCESS_TOKEN)
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if path.startswith("/api/") and not self._authorized():
+            self._send_json(
+                {"error": "Unauthorized — access token required"}, status=401
+            )
+            return
 
         if path == "/":
             self.send_response(200)
@@ -1601,6 +1704,41 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(self.rendered_html)
+            return
+
+        if path in ("/favicon.ico", "/icon-192.png", "/icon-512.png"):
+            fname = path.lstrip("/")
+            fpath = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
+            try:
+                with open(fpath, "rb") as fh:
+                    body = fh.read()
+            except Exception:
+                self._send_json({"error": "Not found"}, status=404)
+                return
+            ctype = "image/x-icon" if fname.endswith(".ico") else "image/png"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/manifest.json":
+            self._send_json(
+                {
+                    "name": "SonicTailSearch",
+                    "short_name": "SonicTail",
+                    "start_url": "/",
+                    "display": "standalone",
+                    "background_color": "#1d0b38",
+                    "theme_color": "#1d0b38",
+                    "icons": [
+                        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+                    ],
+                }
+            )
             return
 
         if path == "/opensearch.xml":
@@ -1686,6 +1824,11 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        if not self._authorized():
+            self._send_json(
+                {"error": "Unauthorized — access token required"}, status=401
+            )
+            return
         content_len = int(self.headers.get("Content-Length", "0"))
         cap = 5_000_000 if parsed.path == "/api/import" else 65536
         raw_body = self.rfile.read(min(content_len, cap))
@@ -1817,6 +1960,10 @@ def main() -> None:
         print("     Override anytime with: SEARCH_BIND_HOST=100.x.y.z python3 tailscale_search.py")
     print(f" [✓] Database index                 : {os.path.abspath(DB_PATH)}")
     print(" [✓] HTTP query access logging      : DISABLED (Zero-Leak)")
+    if ACCESS_TOKEN:
+        print(" [✓] Access token                   : ON (API calls require it)")
+    else:
+        print(" [ ] Access token                   : off (add token.txt to require one)")
     print("=" * 64)
 
     try:

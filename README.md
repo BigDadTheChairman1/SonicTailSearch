@@ -30,6 +30,12 @@ shown separately, and never stored or logged.
   another machine.
 - **OpenSearch** — add SonicTailSearch as your browser's built-in search
   engine; `/?q=...` links work, and pressing `/` focuses the search box.
+- **App icon & launcher** — a purple-and-gold icon (browser tab, desktop
+  shortcut, phone home screen via the web manifest) and a double-click
+  Windows launcher.
+- **Optional access token + fetch guard** — set a token (`SEARCH_TOKEN`
+  or a `token.txt` beside the script) and every API call requires it;
+  crawl/save fetches refuse LAN/private addresses.
 - **Partial-match fallback** — one misspelled or extra word no longer zeroes out
   a private search.
 - Full Unicode support, including Ojibwe syllabics (ᐅᒋᑉᐧᐁᒧᐎᓐ) — syllabic text
