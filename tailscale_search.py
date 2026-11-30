@@ -21,6 +21,7 @@ import base64
 import html
 import http.server
 import json
+import math
 import operator
 import os
 import re
@@ -36,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
@@ -518,6 +520,39 @@ class SearchDatabase:
             "categories": {r["category"]: r["cnt"] for r in cats},
         }
 
+    def list_documents(self) -> List[Dict[str, object]]:
+        """Every indexed document, newest first (for the Manage Index view)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, url, title, category, indexed_at FROM documents ORDER BY id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_document(self, doc_id: int) -> bool:
+        """Remove one document; the FTS delete trigger keeps search in sync."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            return cur.rowcount > 0
+
+    def doc_texts(self) -> List[Dict[str, object]]:
+        """Full text of every document (for TF-IDF reranking), capped so a
+        huge index cannot stall a search."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, url, title, summary, body, category, indexed_at "
+                "FROM documents ORDER BY id LIMIT 2000"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def http_documents(self) -> List[Dict[str, object]]:
+        """Indexed web pages that a refresh can re-fetch."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, url, category FROM documents "
+                "WHERE url LIKE 'http://%' OR url LIKE 'https://%' ORDER BY id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
 
 # ==============================================================================
 # 3B. LIVE WEB SEARCH — fetched by this node on request, never stored/logged
@@ -885,6 +920,225 @@ def web_search(
 
 
 # ==============================================================================
+# 3C. SEMANTIC RERANK (TF-IDF), WIKIPEDIA CARD, PEERS, INDEX REFRESH
+# ==============================================================================
+
+_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _tokenize(text: object) -> List[str]:
+    """Word tokens for TF-IDF. Unicode-aware on purpose: [^\\W_] matches
+    letters in any script, so Ojibwe syllabics tokenize like Latin text."""
+    return [t.lower() for t in _TOKEN_RE.findall(str(text or "")) if len(t) >= 2]
+
+
+def semantic_rerank(
+    db: "SearchDatabase", query: str, results: List[Dict[str, object]]
+) -> List[Dict[str, object]]:
+    """Blend BM25 order with TF-IDF cosine similarity (Gemini's
+    SemanticReranker idea, rebuilt on our Unicode tokenizer): results that
+    are conceptually close to the query rise, and strongly related
+    documents that share no exact keyword can surface as 'related'."""
+    qtoks = _tokenize(query)
+    if not qtoks:
+        return results
+    docs = db.doc_texts()
+    if not docs:
+        return results
+    n_docs = len(docs)
+    df: Counter = Counter()
+    doc_toks: Dict[int, List[str]] = {}
+    for d in docs:
+        toks = (
+            _tokenize(d["title"]) * 3
+            + _tokenize(d["summary"]) * 2
+            + _tokenize(d["body"])
+        )
+        doc_toks[int(d["id"])] = toks
+        for t in set(toks):
+            df[t] += 1
+
+    def idf(t: str) -> float:
+        return math.log((n_docs + 1) / (df.get(t, 0) + 1)) + 1.0
+
+    def vec(toks: List[str]) -> Dict[str, float]:
+        return {t: (1.0 + math.log(c)) * idf(t) for t, c in Counter(toks).items()}
+
+    qv = vec(qtoks)
+    qn = math.sqrt(sum(v * v for v in qv.values())) or 1.0
+    cos: Dict[int, float] = {}
+    for d in docs:
+        dv = vec(doc_toks[int(d["id"])])
+        dn = math.sqrt(sum(v * v for v in dv.values())) or 1.0
+        cos[int(d["id"])] = sum(qv[t] * dv.get(t, 0.0) for t in qv) / (qn * dn)
+
+    n = len(results)
+
+    def blended(item: Tuple[int, Dict[str, object]]) -> float:
+        i, r = item
+        position = 1.0 - (i / max(n, 1))
+        return 0.6 * position + 0.4 * cos.get(int(r["id"]), 0.0)
+
+    ranked = [r for _, r in sorted(enumerate(results), key=blended, reverse=True)]
+    seen = {int(r["id"]) for r in ranked}
+    by_id = {int(d["id"]): d for d in docs}
+    related: List[Dict[str, object]] = []
+    for doc_id, score in sorted(cos.items(), key=lambda kv: kv[1], reverse=True):
+        if doc_id in seen or score < 0.15:
+            continue
+        d = by_id[doc_id]
+        summary = str(d["summary"])
+        related.append(
+            {
+                "id": d["id"],
+                "url": d["url"],
+                "title": d["title"],
+                "summary": summary,
+                "snippet": html.escape(summary[:300]),
+                "category": d["category"],
+                "indexed_at": d["indexed_at"],
+                "score": round(score, 3),
+                "related": True,
+            }
+        )
+        if len(related) >= 5:
+            break
+    return ranked + related
+
+
+_wiki_cache: Dict[str, Tuple[float, Optional[Dict[str, object]]]] = {}
+_wiki_lock = threading.Lock()
+_WIKI_TTL = 600.0
+
+
+def wiki_answer(query: str) -> Optional[Dict[str, object]]:
+    """A Wikipedia knowledge card for short topic queries (Gemini's
+    zero-click instant answer). Fetched by this node, cached 10 minutes,
+    never stored in the index."""
+    q = query.strip()
+    if not (1 <= len(q.split()) <= 4) or any(c in q for c in "?="):
+        return None
+    key = q.lower()
+    now = time.time()
+    with _wiki_lock:
+        hit = _wiki_cache.get(key)
+        if hit and now - hit[0] < _WIKI_TTL:
+            return hit[1]
+    answer: Optional[Dict[str, object]] = None
+    try:
+        api = (
+            "https://en.wikipedia.org/w/api.php?action=opensearch&namespace=0"
+            "&limit=1&format=json&search=" + urllib.parse.quote(q)
+        )
+        raw = _fetch_page_text(api, timeout=4)
+        data = json.loads(raw) if raw else None
+        titles = data[1] if isinstance(data, list) and len(data) > 1 else []
+        if titles:
+            title = str(titles[0])
+            raw2 = _fetch_page_text(
+                "https://en.wikipedia.org/api/rest_v1/page/summary/"
+                + urllib.parse.quote(title.replace(" ", "_")),
+                timeout=4,
+            )
+            summ = json.loads(raw2) if raw2 else None
+            extract = str((summ or {}).get("extract", "")).strip()
+            if extract:
+                page = (
+                    ((summ or {}).get("content_urls", {}).get("desktop", {}) or {}).get(
+                        "page"
+                    )
+                    or "https://en.wikipedia.org/wiki/" + title.replace(" ", "_")
+                )
+                answer = {"title": title, "extract": extract[:600], "url": page}
+    except Exception:
+        answer = None
+    with _wiki_lock:
+        _wiki_cache[key] = (now, answer)
+    return answer
+
+
+def tailnet_peers() -> Dict[str, object]:
+    """Devices on this tailnet, from `tailscale status --json` (Gemini's
+    Tailnet Node Discovery). Empty lists when the CLI is unavailable."""
+    try:
+        proc = subprocess.run(
+            ["tailscale", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        data = json.loads(proc.stdout or "{}")
+    except Exception:
+        return {"self": None, "peers": []}
+
+    def fmt(node: object) -> Optional[Dict[str, object]]:
+        if not isinstance(node, dict):
+            return None
+        ips = node.get("TailscaleIPs") or []
+        out = {
+            "name": str(node.get("HostName", "")),
+            "dns": str(node.get("DNSName", "")).rstrip("."),
+            "ip": str(ips[0]) if ips else "",
+            "os": str(node.get("OS", "")),
+            "online": bool(node.get("Online")),
+        }
+        if not (out["name"] or out["dns"] or out["ip"]):
+            return None
+        return out
+
+    peers = [p for p in (fmt(n) for n in (data.get("Peer") or {}).values()) if p]
+    peers.sort(key=lambda p: (not p["online"], str(p["name"]).lower()))
+    return {"self": fmt(data.get("Self") or {}), "peers": peers}
+
+
+_refresh_state: Dict[str, object] = {
+    "running": False,
+    "last_run": None,
+    "updated": 0,
+    "total": 0,
+}
+_refresh_lock = threading.Lock()
+
+
+def _refresh_worker(db: "SearchDatabase") -> None:
+    docs = db.http_documents()
+    updated = 0
+    for d in docs:
+        info = fetch_and_parse_url(str(d["url"]))
+        if info:
+            db.upsert_document(
+                url=str(d["url"]),
+                title=str(info.get("title") or d["url"]),
+                summary=str(info.get("summary", "")),
+                body=str(info.get("body", "")),
+                category=str(d["category"]),
+            )
+            updated += 1
+    with _refresh_lock:
+        _refresh_state["running"] = False
+        _refresh_state["last_run"] = datetime.now(timezone.utc).isoformat()
+        _refresh_state["updated"] = updated
+        _refresh_state["total"] = len(docs)
+
+
+def start_refresh(db: "SearchDatabase") -> bool:
+    """Re-fetch every indexed web page in the background (Gemini's
+    auto-crawl, on demand). The LAN fetch guard applies to every fetch."""
+    with _refresh_lock:
+        if _refresh_state["running"]:
+            return False
+        _refresh_state["running"] = True
+    threading.Thread(target=_refresh_worker, args=(db,), daemon=True).start()
+    return True
+
+
+def autocrawl_loop(db: "SearchDatabase", hours: float) -> None:
+    while True:
+        time.sleep(hours * 3600.0)
+        start_refresh(db)
+
+
+# ==============================================================================
 # 4. BACKGROUND CRAWLER & LOCAL DIRECTORY INDEXER
 # ==============================================================================
 
@@ -1204,6 +1458,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       border-color: var(--accent);
       transform: translateY(-1px);
     }
+    .result-card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent);
+    }
+    .card-actions {
+      margin-top: 0.45rem;
+      display: flex;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+    .recent-row {
+      margin-top: 0.55rem;
+      font-size: 0.85rem;
+      color: var(--muted);
+      display: none;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      align-items: center;
+    }
+    .recent-row a {
+      color: var(--accent);
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .recent-row a:hover { text-decoration: underline; }
+    .doc-row, .peer-row {
+      display: flex;
+      gap: 0.6rem;
+      align-items: baseline;
+      padding: 0.45rem 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.9rem;
+      flex-wrap: wrap;
+    }
+    .doc-row .grow, .peer-row .grow { flex: 1; min-width: 200px; }
+    .panel { display: none; margin-top: 1rem; }
     .result-url {
       display: flex;
       align-items: center;
@@ -1309,7 +1599,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <main>
     <section class="hero">
       <h1>SonicTailSearch</h1>
-      <p>Fast private search inside your WireGuard mesh — your files first, the live web only when you ask.</p>
+      <p>Fast private search inside your WireGuard mesh — your files first. When your index comes up short, it tops up from the live web and says so.</p>
     </section>
 
     <div class="search-box-wrap">
@@ -1329,6 +1619,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         Also search the live web — fetched by this node via DuckDuckGo (for web searches, your query goes to the search provider; private searches never leave the mesh)
       </label>
     </div>
+
+    <div class="recent-row" id="recentRow"></div>
 
     <div class="tabs">
       <div class="tab-group" id="categoryTabs">
@@ -1373,6 +1665,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <input type="file" id="importFile" accept=".json,application/json" style="display: none;" onchange="importIndex(this)" />
         <span>Back up your whole index, or move it to another machine.</span>
       </div>
+
+      <div class="grid-form" style="margin-top: 0.75rem; grid-template-columns: auto auto auto 1fr;">
+        <button class="secondary" type="button" onclick="toggleManage()">Manage index</button>
+        <button class="secondary" type="button" onclick="togglePeers()">My devices</button>
+        <button class="secondary" type="button" onclick="refreshIndex()">↻ Refresh index</button>
+        <span>See and remove indexed documents, list your tailnet devices, or re-fetch every indexed web page.</span>
+      </div>
+
+      <div class="panel" id="managePanel"></div>
+      <div class="panel" id="peersPanel"></div>
 
       <div class="crawl-status" id="crawlStatus">Status: Idle</div>
     </section>
@@ -1461,20 +1763,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const res = await apiFetch(url);
       const data = await res.json();
       const webResults = data.web_results || [];
+      window._results = data.results || [];
+      selectedIdx = -1;
+      recordRecent(query);
 
       metaBar.textContent = `${data.results.length} private result(s) in ${data.elapsed_ms} ms` +
-        (webOn ? ` • ${webResults.length} web result(s)${data.web_source ? " via " + data.web_source : ""}` : "");
+        (webOn || data.blended ? ` • ${webResults.length} web result(s)${data.web_source ? " via " + data.web_source : ""}${data.blended ? " (auto top-up: your index had fewer than 3 matches)" : ""}` : "");
 
-      const cardFor = (item) => `
+      const cardFor = (item, i) => `
         <article class="result-card">
           <div class="result-url">
-            <span class="cat-tag">${escapeHtml(item.category)}</span>
+            <span class="cat-tag">${escapeHtml(item.category)}</span>${item.related ? '<span class="cat-tag">related</span>' : ""}
             <span>${escapeHtml(item.url)}</span>
           </div>
           <a class="result-title" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
             ${escapeHtml(item.title)}
           </a>
           <div class="result-snippet">${item.snippet}</div>
+          <div class="card-actions">
+            <button class="secondary" onclick="copyResult(${i}, 'url')">Copy URL</button>
+            <button class="secondary" onclick="copyResult(${i}, 'cite')">Copy citation</button>
+          </div>
         </article>`;
 
       const webCardFor = (item, i) => `
@@ -1507,11 +1816,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="result-snippet" style="font-size: 1.2rem;"><strong>${escapeHtml(data.answer)}</strong></div>
           </div>`;
       }
+      if (data.wiki) {
+        out += `
+          <div class="result-card">
+            <div class="result-url">
+              <span class="cat-tag">Wikipedia</span>
+              <span>${escapeHtml(data.wiki.url)}</span>
+            </div>
+            <a class="result-title" href="${escapeHtml(data.wiki.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(data.wiki.title)}</a>
+            <div class="result-snippet">${escapeHtml(data.wiki.extract)}</div>
+          </div>`;
+      }
       out += data.results.map(cardFor).join("");
       if (webResults.length > 0) {
         out += `
           <div class="result-card">
-            <div class="result-snippet"><strong>From the live web</strong> — fetched by this node via ${escapeHtml(data.web_source || "a web search provider")}. Public results, not from your private index.</div>
+            <div class="result-snippet">${data.blended ? "<strong>From the live web</strong> — your index had fewer than 3 matches, so these topped it up" : "<strong>From the live web</strong> — fetched by this node"} via ${escapeHtml(data.web_source || "a web search provider")}. Public results, not from your private index, and never stored.</div>
           </div>`;
         window._webResults = webResults;
         out += webResults.map((item, i) => webCardFor(item, i)).join("");
@@ -1609,9 +1929,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const data = await res.json();
       document.getElementById("docCount").textContent = `${data.stats.total_documents} docs`;
       const st = data.crawler;
-      const msg = st.running
+      let msg = st.running
         ? `Crawling (${st.pages_indexed} indexed): ${st.current_url}`
         : st.last_message;
+      if (data.refresh && data.refresh.running) {
+        msg = "Refreshing indexed web pages in the background...";
+      } else if (data.refresh && data.refresh.last_run) {
+        msg += ` • Index last refreshed ${String(data.refresh.last_run).slice(0, 10)} (${data.refresh.updated}/${data.refresh.total} pages updated)`;
+      }
       document.getElementById("crawlStatus").textContent = "Status: " + msg;
     }
 
@@ -1619,6 +1944,129 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       await refreshStats();
       setTimeout(refreshStats, 2000);
       setTimeout(refreshStats, 5000);
+    }
+
+    // --- Recent searches (kept in this browser only, never sent anywhere) ---
+    function recordRecent(q) {
+      q = (q || "").trim();
+      if (!q) return;
+      let list = [];
+      try { list = JSON.parse(localStorage.getItem("stsRecent") || "[]"); } catch (e) { list = []; }
+      list = [q].concat(list.filter(x => x.toLowerCase() !== q.toLowerCase())).slice(0, 10);
+      try { localStorage.setItem("stsRecent", JSON.stringify(list)); } catch (e) {}
+      renderRecent();
+    }
+
+    function renderRecent() {
+      let list = [];
+      try { list = JSON.parse(localStorage.getItem("stsRecent") || "[]"); } catch (e) { list = []; }
+      const row = document.getElementById("recentRow");
+      if (!list.length) { row.style.display = "none"; row.innerHTML = ""; return; }
+      row.style.display = "flex";
+      row.innerHTML = "<span>Recent:</span>" +
+        list.map(q => `<a onclick="applySample(this.textContent)">${escapeHtml(q)}</a>`).join("") +
+        `<a onclick="clearRecent()">clear</a>`;
+    }
+
+    function clearRecent() {
+      try { localStorage.removeItem("stsRecent"); } catch (e) {}
+      renderRecent();
+    }
+
+    // --- Copy buttons on result cards ---
+    async function copyResult(i, kind) {
+      const item = (window._results || [])[i];
+      if (!item) return;
+      const text = kind === "cite" ? `${item.title} — ${item.url}` : item.url;
+      try { await navigator.clipboard.writeText(text); } catch (e) {}
+    }
+
+    // --- Keyboard navigation: up/down highlight, Enter opens, Esc clears ---
+    let selectedIdx = -1;
+    function resultCards() {
+      return Array.from(resultsList.querySelectorAll(".result-card")).filter(c => c.querySelector("a.result-title"));
+    }
+    function selectCard(i) {
+      const cards = resultCards();
+      if (!cards.length) return;
+      selectedIdx = Math.max(0, Math.min(i, cards.length - 1));
+      cards.forEach((c, j) => c.classList.toggle("selected", j === selectedIdx));
+      cards[selectedIdx].scrollIntoView({ block: "nearest" });
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" && resultCards().length) { e.preventDefault(); selectCard(selectedIdx + 1); }
+      else if (e.key === "ArrowUp" && resultCards().length) { e.preventDefault(); selectCard(selectedIdx - 1); }
+      else if (e.key === "Enter" && selectedIdx >= 0 && document.activeElement !== searchInput) {
+        const cards = resultCards();
+        const link = cards[selectedIdx] && cards[selectedIdx].querySelector("a.result-title");
+        if (link) window.open(link.href, "_blank");
+      } else if (e.key === "Escape") {
+        selectedIdx = -1;
+        resultCards().forEach(c => c.classList.remove("selected"));
+      }
+    });
+
+    // --- Manage index: list and delete documents ---
+    async function toggleManage() {
+      const panel = document.getElementById("managePanel");
+      if (panel.style.display === "block") { panel.style.display = "none"; return; }
+      const res = await apiFetch("/api/docs");
+      const data = await res.json();
+      const docs = data.documents || [];
+      panel.innerHTML = "<h3 style='margin:0.4rem 0;'>Indexed documents (" + docs.length + ")</h3>" +
+        (docs.length ? docs.map(d => `
+          <div class="doc-row">
+            <span class="cat-tag">${escapeHtml(d.category)}</span>
+            <span class="grow"><strong>${escapeHtml(d.title)}</strong><br /><span style="color: var(--muted);">${escapeHtml(d.url)}</span></span>
+            <button class="secondary" onclick="deleteDoc(${d.id})">Delete</button>
+          </div>`).join("") : "<p>No documents indexed yet.</p>");
+      panel.style.display = "block";
+    }
+
+    async function deleteDoc(id) {
+      const res = await apiFetch("/api/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id })
+      });
+      const data = await res.json();
+      if (data.deleted) {
+        document.getElementById("managePanel").style.display = "none";
+        toggleManage();
+        refreshStats();
+      }
+    }
+
+    // --- Tailnet devices ---
+    async function togglePeers() {
+      const panel = document.getElementById("peersPanel");
+      if (panel.style.display === "block") { panel.style.display = "none"; return; }
+      const res = await apiFetch("/api/peers");
+      const data = await res.json();
+      const row = (p, isSelf) => `
+        <div class="peer-row">
+          <span style="color: ${p.online ? "#4ade80" : "#64748b"};">●</span>
+          <span class="grow"><strong>${escapeHtml(p.name || p.dns || "device")}</strong>${isSelf ? " (this server)" : ""}<br />
+          <span style="color: var(--muted);">${escapeHtml(p.ip)}${p.dns ? " • " + escapeHtml(p.dns) : ""}${p.os ? " • " + escapeHtml(p.os) : ""}</span></span>
+          <span>${p.online ? "online" : "offline"}</span>
+        </div>`;
+      const all = (data.self ? [Object.assign({}, data.self, { _self: true })] : []).concat(data.peers || []);
+      panel.innerHTML = "<h3 style='margin:0.4rem 0;'>Your tailnet devices (" + all.length + ")</h3>" +
+        (all.length ? all.map(p => row(p, p._self)).join("") : "<p>No devices found — the Tailscale CLI may not be available on the server.</p>");
+      panel.style.display = "block";
+    }
+
+    // --- Refresh every indexed web page ---
+    async function refreshIndex() {
+      const res = await apiFetch("/api/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      const data = await res.json();
+      document.getElementById("crawlStatus").textContent = "Status: " + (data.message || "Refresh requested.");
+      setTimeout(refreshStats, 3000);
+      setTimeout(refreshStats, 10000);
     }
 
     function escapeHtml(str) {
@@ -1642,6 +2090,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       runSearch();
     }
 
+    renderRecent();
     refreshStats();
   </script>
 </body>
@@ -1797,18 +2246,44 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
                 "web_results": [],
                 "web_source": None,
                 "web_error": None,
+                "wiki": None,
+                "blended": False,
             }
             want_web = qs.get("web", ["0"])[0].lower() in (
                 "1",
                 "true",
                 "yes",
             ) or category == "web"
+            if (
+                not want_web
+                and category == "all"
+                and query.strip()
+                and not payload["answer"]
+                and len(results) < 3
+            ):
+                # Hybrid mode (Gemini's idea): when your own index comes up
+                # short, live web results top it up automatically — clearly
+                # labeled in the page, fetched by this node, never stored.
+                want_web = True
+                payload["blended"] = True
             if want_web and query.strip():
                 web_results, web_source, web_error = web_search(query)
                 payload["web_results"] = web_results
                 payload["web_source"] = web_source
                 payload["web_error"] = web_error
+                if not payload["answer"]:
+                    payload["wiki"] = wiki_answer(query)
+            if category == "all" and query.strip():
+                payload["results"] = semantic_rerank(self.db, query, results)
             self._send_json(payload)
+            return
+
+        if path == "/api/docs":
+            self._send_json({"documents": self.db.list_documents()})
+            return
+
+        if path == "/api/peers":
+            self._send_json(tailnet_peers())
             return
 
         if path == "/api/stats":
@@ -1816,6 +2291,7 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
                 {
                     "stats": self.db.stats(),
                     "crawler": self.crawler.status,
+                    "refresh": dict(_refresh_state),
                 }
             )
             return
@@ -1918,6 +2394,35 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/api/delete":
+            try:
+                doc_id = int(payload.get("id", 0))
+            except Exception:
+                doc_id = 0
+            deleted = self.db.delete_document(doc_id) if doc_id else False
+            self._send_json(
+                {
+                    "deleted": deleted,
+                    "message": "Document removed from your index."
+                    if deleted
+                    else "No document with that id.",
+                }
+            )
+            return
+
+        if parsed.path == "/api/refresh":
+            started = start_refresh(self.db)
+            self._send_json(
+                {
+                    "started": started,
+                    "message": "Refreshing every indexed web page in the background..."
+                    if started
+                    else "A refresh is already running.",
+                    "refresh": dict(_refresh_state),
+                }
+            )
+            return
+
         self._send_json({"error": "Not found"}, status=404)
 
 
@@ -1925,9 +2430,21 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
 # 7. MAIN ENTRYPOINT
 # ==============================================================================
 
+def _already_running(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
 def main() -> None:
     bind_host, is_tailscale = get_bind_host()
     port = DEFAULT_PORT
+
+    if _already_running(bind_host, port):
+        print(f"SonicTailSearch is already running at http://{bind_host}:{port} — not starting a second copy.")
+        return
 
     db = SearchDatabase(DB_PATH)
     crawler = CrawlManager(db)
@@ -1965,6 +2482,16 @@ def main() -> None:
     else:
         print(" [ ] Access token                   : off (add token.txt to require one)")
     print("=" * 64)
+
+    try:
+        autocrawl_hours = float(os.environ.get("SEARCH_AUTOCRAWL_HOURS", "0") or 0)
+    except ValueError:
+        autocrawl_hours = 0.0
+    if autocrawl_hours > 0:
+        threading.Thread(
+            target=autocrawl_loop, args=(db, autocrawl_hours), daemon=True
+        ).start()
+        print(f" [✓] Auto-refresh               : every {autocrawl_hours:g} hour(s)")
 
     try:
         server.serve_forever()

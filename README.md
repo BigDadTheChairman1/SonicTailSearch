@@ -32,7 +32,16 @@ shown separately, and never stored or logged.
   engine; `/?q=...` links work, and pressing `/` focuses the search box.
 - **App icon & launcher** — a purple-and-gold icon (browser tab, desktop
   shortcut, phone home screen via the web manifest) and a double-click
-  Windows launcher.
+  Windows launcher. Single-instance guard: extra clicks never spawn
+  extra copies.
+- **Hybrid blending & semantic rerank** — when your index has fewer than
+  3 matches, live web results top it up (labeled, never stored), and a
+  TF-IDF reranker surfaces conceptually related documents even without
+  exact keyword matches (Unicode tokenizer — Ojibwe syllabics included).
+- **Wikipedia knowledge card** on web searches, **Manage Index**
+  (list/delete documents), **tailnet device list**, keyboard navigation,
+  recent searches (browser-only), copy URL/citation buttons, and a
+  one-click index refresh (or scheduled via `SEARCH_AUTOCRAWL_HOURS`).
 - **Optional access token + fetch guard** — set a token (`SEARCH_TOKEN`
   or a `token.txt` beside the script) and every API call requires it;
   crawl/save fetches refuse LAN/private addresses.
