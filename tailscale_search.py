@@ -16,10 +16,12 @@ Features:
 - Modern, responsive dark/light adaptive web UI with zero external dependencies
 """
 
+import ast
 import base64
 import html
 import http.server
 import json
+import operator
 import os
 import re
 import socket
@@ -438,6 +440,14 @@ class SearchDatabase:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return results, elapsed_ms
 
+    def export_documents(self) -> List[Dict[str, object]]:
+        """All indexed documents as plain dicts (for /api/export backups)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT url, title, summary, body, category FROM documents ORDER BY id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def stats(self) -> Dict[str, object]:
         with self._lock, self._connect() as conn:
             total = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
@@ -708,6 +718,54 @@ def _keep_relevant(
     return kept or results
 
 
+_CALC_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+
+def _eval_calc(node: ast.AST) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_calc(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.BinOp) and type(node.op) in _CALC_OPS:
+        left, right = _eval_calc(node.left), _eval_calc(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+            raise ValueError("exponent too large")
+        return float(_CALC_OPS[type(node.op)](left, right))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _CALC_OPS:
+        return float(_CALC_OPS[type(node.op)](_eval_calc(node.operand)))
+    raise ValueError("not arithmetic")
+
+
+def instant_answer(query: str) -> Optional[str]:
+    """A calculator that never touches the network: if the whole query is
+    arithmetic, answer it locally (grant math: 250*12 = 3,000). Anything
+    that is not pure numbers-and-operators returns None."""
+    q = query.strip().replace(",", "")
+    if (
+        not re.fullmatch(r"[\d\s\.\+\-\*/%\(\)]+", q)
+        or not any(c.isdigit() for c in q)
+        or not any(c in "+-*/%" for c in q)
+    ):
+        return None
+    try:
+        value = _eval_calc(ast.parse(q, mode="eval"))
+    except Exception:
+        return None
+    if value == int(value) and abs(value) < 1e15:
+        return f"{q} = {int(value):,}"
+    return f"{q} = {value:,.4f}".rstrip("0").rstrip(".")
+
+
 def web_search(
     query: str, limit: int = 10
 ) -> Tuple[List[Dict[str, object]], Optional[str], Optional[str]]:
@@ -891,6 +949,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SonicTailSearch • Private Tailnet Search</title>
+  <link rel="search" type="application/opensearchdescription+xml" title="SonicTailSearch" href="/opensearch.xml" />
   <style>
     :root {
       --bg: #0b0f17;
@@ -1194,7 +1253,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <input
         type="text"
         id="searchInput"
-        placeholder="Search treaties, cases, notes, or type !law / !docs..."
+        placeholder="Search treaties, cases, notes — or try !bryan, !millelacs, !leechlake..."
         autocomplete="off"
         autofocus
       />
@@ -1245,6 +1304,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <button class="secondary" onclick="indexFolder()">Index Folder</button>
       </div>
 
+      <div class="grid-form" style="margin-top: 0.75rem; grid-template-columns: auto auto 1fr;">
+        <a href="/api/export"><button class="secondary" type="button">Export index (JSON)</button></a>
+        <button class="secondary" onclick="document.getElementById('importFile').click()">Import index (JSON)</button>
+        <input type="file" id="importFile" accept=".json,application/json" style="display: none;" onchange="importIndex(this)" />
+        <span>Back up your whole index, or move it to another machine.</span>
+      </div>
+
       <div class="crawl-status" id="crawlStatus">Status: Idle</div>
     </section>
   </main>
@@ -1278,10 +1344,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       runSearch();
     }
 
+    const BANG_ALIASES = {
+      bryan: "Bryan v. Itasca County Public Law 280 taxation trust land",
+      millelacs: "Minnesota v. Mille Lacs Band treaty rights",
+      leechlake: "Leech Lake Band of Ojibwe",
+      herrera: "Herrera v. Wyoming treaty hunting rights"
+    };
+
     function parseBang(raw) {
-      const match = raw.match(/^!(law|docs|culture|web|all)\s+(.*)$/i);
-      if (match) {
-        return { category: match[1].toLowerCase(), query: match[2].trim() };
+      const cat = raw.match(/^!(law|docs|culture|web|all)\s+(.*)$/i);
+      if (cat) {
+        return { category: cat[1].toLowerCase(), query: cat[2].trim() };
+      }
+      const alias = raw.match(/^!(\w+)\s*(.*)$/i);
+      if (alias && BANG_ALIASES[alias[1].toLowerCase()]) {
+        const extra = alias[2].trim();
+        return {
+          category: "all",
+          query: BANG_ALIASES[alias[1].toLowerCase()] + (extra ? " " + extra : "")
+        };
       }
       return { category: currentCategory, query: raw.trim() };
     }
@@ -1317,7 +1398,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="result-snippet">${item.snippet}</div>
         </article>`;
 
-      if (data.results.length === 0 && webResults.length === 0) {
+      const webCardFor = (item, i) => `
+        <article class="result-card">
+          <div class="result-url">
+            <span class="cat-tag">${escapeHtml(item.category)}</span>
+            <span>${escapeHtml(item.url)}</span>
+          </div>
+          <a class="result-title" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
+            ${escapeHtml(item.title)}
+          </a>
+          <div class="result-snippet">${item.snippet}</div>
+          <div style="margin-top: 0.45rem;">
+            <button class="secondary" onclick="saveToIndex(this, ${i})">+ Save to my index</button>
+          </div>
+        </article>`;
+
+      if (data.results.length === 0 && webResults.length === 0 && !data.answer) {
         resultsList.innerHTML = `
           <div class="result-card">
             <div class="result-snippet">No matching documents found for <strong>${escapeHtml(query)}</strong>. Try crawling a URL or indexing local notes below.${data.web_error ? " Live web search also came back empty (" + escapeHtml(data.web_error) + ")." : ""}</div>
@@ -1325,13 +1421,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
-      let out = data.results.map(cardFor).join("");
+      let out = "";
+      if (data.answer) {
+        out += `
+          <div class="result-card">
+            <div class="result-snippet" style="font-size: 1.2rem;"><strong>${escapeHtml(data.answer)}</strong></div>
+          </div>`;
+      }
+      out += data.results.map(cardFor).join("");
       if (webResults.length > 0) {
         out += `
           <div class="result-card">
             <div class="result-snippet"><strong>From the live web</strong> — fetched by this node via ${escapeHtml(data.web_source || "a web search provider")}. Public results, not from your private index.</div>
           </div>`;
-        out += webResults.map(cardFor).join("");
+        window._webResults = webResults;
+        out += webResults.map((item, i) => webCardFor(item, i)).join("");
       } else if (webOn && data.web_error) {
         out += `
           <div class="result-card">
@@ -1372,6 +1476,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       refreshStats();
     }
 
+    async function saveToIndex(btn, i) {
+      const item = (window._webResults || [])[i];
+      if (!item) return;
+      btn.disabled = true;
+      btn.textContent = "Saving...";
+      try {
+        const res = await fetch("/api/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: item.url })
+        });
+        const data = await res.json();
+        btn.textContent = data.saved ? "✓ Saved to index" : "Couldn't save that page";
+        if (data.saved) refreshStats();
+      } catch (e) {
+        btn.textContent = "Couldn't save that page";
+      }
+    }
+
+    async function importIndex(input) {
+      const file = input.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const res = await fetch("/api/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: text
+        });
+        const data = await res.json();
+        document.getElementById("crawlStatus").textContent = "Status: " + (data.message || "Import finished.");
+        refreshStats();
+      } catch (e) {
+        document.getElementById("crawlStatus").textContent = "Status: Import failed — that was not a valid index file.";
+      }
+      input.value = "";
+    }
+
     async function refreshStats() {
       const res = await fetch("/api/stats");
       const data = await res.json();
@@ -1395,6 +1537,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "/" && document.activeElement !== searchInput) {
+        e.preventDefault();
+        searchInput.focus();
+      }
+    });
+
+    const startQ = new URLSearchParams(location.search).get("q");
+    if (startQ) {
+      searchInput.value = startQ;
+      runSearch();
     }
 
     refreshStats();
@@ -1448,6 +1603,49 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(self.rendered_html)
             return
 
+        if path == "/opensearch.xml":
+            host = (
+                self.headers.get("Host", "localhost")
+                .replace("&", "&amp;")
+                .replace("<", "")
+                .replace(">", "")
+                .replace('"', "")
+            )
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">'
+                "<ShortName>SonicTailSearch</ShortName>"
+                "<Description>Private search across your own devices (SonicTailSearch)</Description>"
+                f'<Url type="text/html" template="http://{host}/?q={{searchTerms}}"/>'
+                "</OpenSearchDescription>"
+            )
+            body = xml.encode("utf-8")
+            self.send_response(200)
+            self.send_header(
+                "Content-Type", "application/opensearchdescription+xml; charset=utf-8"
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/api/export":
+            payload_out = {
+                "app": "SonicTailSearch",
+                "version": 1,
+                "documents": self.db.export_documents(),
+            }
+            encoded = json.dumps(payload_out).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header(
+                "Content-Disposition", 'attachment; filename="sonictailsearch-index.json"'
+            )
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            return
+
         if path == "/api/search":
             query = qs.get("q", [""])[0]
             category = qs.get("category", ["all"])[0]
@@ -1456,6 +1654,7 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
                 "query": query,
                 "category": category,
                 "elapsed_ms": elapsed_ms,
+                "answer": instant_answer(query),
                 "results": results,
                 "web_results": [],
                 "web_source": None,
@@ -1488,7 +1687,8 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         content_len = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(min(content_len, 65536))
+        cap = 5_000_000 if parsed.path == "/api/import" else 65536
+        raw_body = self.rfile.read(min(content_len, cap))
         try:
             payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
         except Exception:
@@ -1525,6 +1725,54 @@ class SearchRequestHandler(http.server.BaseHTTPRequestHandler):
                 else f"No readable .md/.txt/.html files found in {folder}."
             )
             self._send_json({"indexed": count, "message": msg})
+            return
+
+        if parsed.path == "/api/save":
+            url = str(payload.get("url", "")).strip()
+            if not url.startswith(("http://", "https://")):
+                self._send_json(
+                    {"message": "URL must start with http:// or https://"}, status=400
+                )
+                return
+            info = fetch_and_parse_url(url)
+            if not info:
+                self._send_json({"message": "Could not fetch that page."}, status=400)
+                return
+            self.db.upsert_document(
+                url=url,
+                title=str(info.get("title") or url),
+                summary=str(info.get("summary", "")),
+                body=str(info.get("body", "")),
+                category="web",
+            )
+            self._send_json(
+                {"saved": True, "message": f"Saved to your index: {info.get('title') or url}"}
+            )
+            return
+
+        if parsed.path == "/api/import":
+            docs = payload.get("documents", [])
+            if not isinstance(docs, list):
+                self._send_json(
+                    {"message": "Expected an index file with a documents list."},
+                    status=400,
+                )
+                return
+            count = 0
+            for d in docs:
+                if not isinstance(d, dict) or not d.get("url"):
+                    continue
+                self.db.upsert_document(
+                    url=str(d["url"]),
+                    title=str(d.get("title") or d["url"]),
+                    summary=str(d.get("summary", "")),
+                    body=str(d.get("body", "")),
+                    category=str(d.get("category", "docs")) or "docs",
+                )
+                count += 1
+            self._send_json(
+                {"imported": count, "message": f"Imported {count} document(s) into your index."}
+            )
             return
 
         self._send_json({"error": "Not found"}, status=404)

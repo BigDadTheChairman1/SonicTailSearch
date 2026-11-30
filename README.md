@@ -20,6 +20,16 @@ shown separately, and never stored or logged.
   real addresses, and off-topic one-word matches are filtered out.
 - **Categories and bang shortcuts** — Law, Docs, Culture, Web tabs, plus
   `!law`, `!docs`, `!culture`, `!web`, `!all` prefixes.
+- **Custom case bangs** — `!bryan`, `!millelacs`, `!leechlake`, `!herrera`
+  jump straight to the key cases.
+- **Calculator answers** — type `250*12` and get an instant, fully local
+  answer card. No network involved.
+- **Save to index** — one click on any web result files the page into your
+  private index.
+- **Export / Import** — back up the whole index as JSON, or move it to
+  another machine.
+- **OpenSearch** — add SonicTailSearch as your browser's built-in search
+  engine; `/?q=...` links work, and pressing `/` focuses the search box.
 - **Partial-match fallback** — one misspelled or extra word no longer zeroes out
   a private search.
 - Full Unicode support, including Ojibwe syllabics (ᐅᒋᑉᐧᐁᒧᐎᓐ) — syllabic text
